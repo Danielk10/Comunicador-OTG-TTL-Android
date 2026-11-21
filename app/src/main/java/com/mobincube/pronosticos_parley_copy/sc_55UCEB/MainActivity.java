@@ -31,13 +31,17 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
+import com.google.android.gms.ads.AdError;
 import com.google.android.gms.ads.AdListener;
 import com.google.android.gms.ads.AdLoader;
 import com.google.android.gms.ads.AdRequest;
 import com.google.android.gms.ads.AdSize;
 import com.google.android.gms.ads.AdView;
+import com.google.android.gms.ads.FullScreenContentCallback;
 import com.google.android.gms.ads.LoadAdError;
 import com.google.android.gms.ads.MobileAds;
+import com.google.android.gms.ads.interstitial.InterstitialAd;
+import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback;
 import com.google.android.gms.ads.nativead.NativeAd;
 import com.google.android.gms.ads.nativead.NativeAdOptions;
 import com.google.android.gms.ads.nativead.NativeAdView;
@@ -80,9 +84,22 @@ public class MainActivity extends AppCompatActivity implements UsbSerialListener
     // ── Google AdMob ────────────────────────────────────────────────────────
     private FrameLayout  bannerContainer;
     private AdView       adViewBanner;
+    private boolean      bannerLoaded = false;
     private View         nativeAdCard;
     private NativeAdView nativeAdView;
     private NativeAd     currentNativeAd;
+
+    // Interstitial "TerminacionProceso": se precarga al iniciar una operación
+    // larga y se muestra al terminar, con cooldown para no saturar al usuario.
+    private InterstitialAd currentInterstitialAd;
+    private long           interstitialLoadedAt = 0;
+    private long           lastInterstitialShownAt = 0;
+    private boolean        interstitialLoading = false;
+
+    private static final String INTERSTITIAL_AD_UNIT_ID =
+            "ca-app-pub-5141499161332805/4416540427";
+    private static final long INTERSTITIAL_TTL_MS = 60 * 60 * 1000L;
+    private static final long INTERSTITIAL_COOLDOWN_MS = 3 * 60 * 1000L;
 
     // ── Estado de la máquina ────────────────────────────────────────────────
     private volatile ProtocolState state = ProtocolState.IDLE;
@@ -315,6 +332,7 @@ public class MainActivity extends AppCompatActivity implements UsbSerialListener
         currentAddress = 0;
         readStream     = new ByteArrayOutputStream();
         state          = ProtocolState.READING;
+        preloadInterstitialAd();
 
         log("Leyendo " + totalSize + " bytes [" + spinnerModel.getSelectedItem() + "]...");
         hexHelper.showPopup(getString(R.string.popup_reading), totalSize);
@@ -343,6 +361,7 @@ public class MainActivity extends AppCompatActivity implements UsbSerialListener
             updateUIState(true);
             hexHelper.renderFinal(eepromBuffer);
             hexHelper.updateProgress(eepromBuffer.length);
+            maybeShowInterstitialOnProcessEnd();
         });
     }
 
@@ -402,6 +421,7 @@ public class MainActivity extends AppCompatActivity implements UsbSerialListener
             acquireWakeLock();
             state = ProtocolState.WRITING;
             currentAddress = 0;
+            preloadInterstitialAd();
             log("Escribiendo " + totalSize + " bytes...");
             hexHelper.showPopup(getString(R.string.popup_writing), totalSize);
             updateUIState(true);
@@ -440,6 +460,7 @@ public class MainActivity extends AppCompatActivity implements UsbSerialListener
             updateUIState(true);
             hexHelper.updateProgress(writeDataBuffer.length);
             hexHelper.renderFinal(writeDataBuffer);
+            maybeShowInterstitialOnProcessEnd();
         });
     }
 
@@ -451,6 +472,7 @@ public class MainActivity extends AppCompatActivity implements UsbSerialListener
         if (!serialManager.isConnected()) return;
         acquireWakeLock();
         cacheProtocol();
+        preloadInterstitialAd();
         byte[] cmd = cachedProtocol.buildEraseCommand(cachedModelIndex);
 
         if (cmd == null) {
@@ -481,6 +503,7 @@ public class MainActivity extends AppCompatActivity implements UsbSerialListener
             Toast.makeText(this, R.string.toast_erase_complete, Toast.LENGTH_SHORT).show();
             updateUIState(serialManager.isConnected());
             hexHelper.dismiss();
+            maybeShowInterstitialOnProcessEnd();
         });
     }
 
@@ -538,6 +561,7 @@ public class MainActivity extends AppCompatActivity implements UsbSerialListener
         if (!serialManager.isConnected()) return;
         acquireWakeLock();
         cacheProtocol();
+        preloadInterstitialAd();
 
         if (cachedProtocol instanceof I2cProtocol) {
             int sz = cachedProtocol.getTotalSize(cachedModelIndex);
@@ -1229,6 +1253,7 @@ public class MainActivity extends AppCompatActivity implements UsbSerialListener
             adViewBanner.destroy();
             adViewBanner = null;
         }
+        bannerLoaded = false;
         if (bannerContainer != null) {
             bannerContainer.removeAllViews();
             bannerContainer.setVisibility(View.GONE);
@@ -1239,6 +1264,127 @@ public class MainActivity extends AppCompatActivity implements UsbSerialListener
         }
         if (nativeAdCard != null) {
             nativeAdCard.setVisibility(View.GONE);
+        }
+        currentInterstitialAd = null;
+        interstitialLoadedAt = 0;
+        interstitialLoading = false;
+    }
+
+    // =========================================================================
+    // INTERSTITIAL "TerminacionProceso"
+    // =========================================================================
+
+    /**
+     * Precarga el interstitial al iniciar una operación larga. Así el anuncio
+     * está listo cuando el proceso termina, sin bloquear ni dejar cargas
+     * desperdiciadas de sesiones anteriores.
+     */
+    private void preloadInterstitialAd() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        if (!ConsentManager.canRequestAds()) {
+            return;
+        }
+        if (interstitialLoading || isInterstitialFresh()) {
+            return;
+        }
+
+        interstitialLoading = true;
+        InterstitialAd.load(
+                this,
+                INTERSTITIAL_AD_UNIT_ID,
+                new AdRequest.Builder().build(),
+                new InterstitialAdLoadCallback() {
+                    @Override
+                    public void onAdLoaded(@NonNull InterstitialAd interstitialAd) {
+                        currentInterstitialAd = interstitialAd;
+                        interstitialLoadedAt = System.currentTimeMillis();
+                        interstitialLoading = false;
+                        Log.d(TAG, "AdMob Interstitial cargado.");
+                    }
+
+                    @Override
+                    public void onAdFailedToLoad(@NonNull LoadAdError adError) {
+                        currentInterstitialAd = null;
+                        interstitialLoadedAt = 0;
+                        interstitialLoading = false;
+                        Log.w(TAG, "AdMob Interstitial fallo al cargar: Código="
+                                + adError.getCode() + ", Mensaje=" + adError.getMessage());
+                    }
+                });
+    }
+
+    private boolean isInterstitialFresh() {
+        return currentInterstitialAd != null
+                && interstitialLoadedAt > 0
+                && System.currentTimeMillis() - interstitialLoadedAt < INTERSTITIAL_TTL_MS;
+    }
+
+    private boolean canShowInterstitialNow() {
+        return ConsentManager.canRequestAds()
+                && isInterstitialFresh()
+                && System.currentTimeMillis() - lastInterstitialShownAt
+                        >= INTERSTITIAL_COOLDOWN_MS;
+    }
+
+    /**
+     * Se llama al terminar una operación. Espera un instante para que el
+     * usuario vea el resultado y luego muestra el anuncio si ya está listo.
+     */
+    private void maybeShowInterstitialOnProcessEnd() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        mainHandler.postDelayed(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            if (canShowInterstitialNow()) {
+                showInterstitialIfAvailable();
+            } else {
+                preloadInterstitialAd();
+            }
+        }, 600);
+    }
+
+    private boolean showInterstitialIfAvailable() {
+        if (isFinishing() || isDestroyed() || !canShowInterstitialNow()) {
+            return false;
+        }
+
+        final InterstitialAd ad = currentInterstitialAd;
+        currentInterstitialAd = null;
+        interstitialLoadedAt = 0;
+        lastInterstitialShownAt = System.currentTimeMillis();
+
+        ad.setFullScreenContentCallback(new FullScreenContentCallback() {
+            @Override
+            public void onAdDismissedFullScreenContent() {
+                restoreBannerAfterFullScreen();
+            }
+
+            @Override
+            public void onAdFailedToShowFullScreenContent(@NonNull AdError adError) {
+                Log.w(TAG, "Fallo al mostrar Interstitial: " + adError.getMessage());
+                restoreBannerAfterFullScreen();
+            }
+        });
+
+        // El banner no debe quedar detrás de la pantalla completa.
+        if (bannerContainer != null) {
+            bannerContainer.setVisibility(View.GONE);
+        }
+        ad.show(this);
+        return true;
+    }
+
+    private void restoreBannerAfterFullScreen() {
+        if (bannerContainer != null
+                && adViewBanner != null
+                && bannerLoaded
+                && ConsentManager.canRequestAds()) {
+            bannerContainer.setVisibility(View.VISIBLE);
         }
     }
 
@@ -1258,6 +1404,7 @@ public class MainActivity extends AppCompatActivity implements UsbSerialListener
                 @Override
                 public void onAdLoaded() {
                     super.onAdLoaded();
+                    bannerLoaded = true;
                     Log.d(TAG, "AdMob Banner cargado exitosamente.");
                     bannerContainer.setVisibility(View.VISIBLE);
                 }
@@ -1265,6 +1412,7 @@ public class MainActivity extends AppCompatActivity implements UsbSerialListener
                 @Override
                 public void onAdFailedToLoad(@NonNull LoadAdError adError) {
                     super.onAdFailedToLoad(adError);
+                    bannerLoaded = false;
                     Log.e(TAG, "AdMob Banner fallo al cargar: Código=" + adError.getCode()
                             + " (" + getAdMobErrorMessage(adError.getCode()) + ")"
                             + ", Mensaje=" + adError.getMessage()
@@ -1496,6 +1644,7 @@ public class MainActivity extends AppCompatActivity implements UsbSerialListener
         if (currentNativeAd != null) {
             currentNativeAd.destroy();
         }
+        currentInterstitialAd = null;
         super.onDestroy();
         releaseWakeLock();
         serialManager.cleanup();
